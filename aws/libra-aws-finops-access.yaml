@@ -1,0 +1,510 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Libra AWS FinOps read-only onboarding template, version 1.2.6.
+  Creates a cross-account read-only IAM role, a private S3 bucket, and an
+  AWS Billing Data Export using the FOCUS 1.2 AWS schema.
+
+Metadata:
+  Template:
+    Name: Libra AWS FinOps Access
+    Version: 1.2.6
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Customer information
+        Parameters:
+          - CustomerReference
+      - Label:
+          default: Access configuration
+        Parameters:
+          - CustomerRoleName
+          - MaximumSessionDuration
+    ParameterLabels:
+      CustomerReference:
+        default: Customer reference
+      CustomerRoleName:
+        default: Customer-side IAM role name
+      MaximumSessionDuration:
+        default: Maximum role session duration
+
+Parameters:
+  CustomerReference:
+    Type: String
+    Description: >
+      A short identifier for the customer or environment. Use lowercase
+      letters, numbers, and hyphens only.
+    AllowedPattern: "^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$"
+    ConstraintDescription: >
+      Enter 3-40 lowercase letters, numbers, or hyphens, beginning and ending
+      with a letter or number.
+
+  CustomerRoleName:
+    Type: String
+    Default: Libra-FinOps-ReadOnly
+    MinLength: 1
+    MaxLength: 64
+    AllowedPattern: "^[A-Za-z0-9+=,.@_-]+$"
+    Description: Name of the read-only role created in the customer account.
+
+  MaximumSessionDuration:
+    Type: Number
+    Default: 3600
+    AllowedValues:
+      - 3600
+      - 7200
+      - 14400
+    Description: Maximum assumed-role session duration in seconds.
+
+Rules:
+  DeployDataExportsInUsEast1:
+    Assertions:
+      - Assert: !Equals
+          - !Ref AWS::Region
+          - us-east-1
+        AssertDescription: >
+          Deploy this stack in US East (N. Virginia), us-east-1, because AWS
+          Billing Data Exports is managed through that region.
+
+Resources:
+  FocusExportBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: RetainNoncurrentVersionsFor90Days
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Purpose
+          Value: Libra-FOCUS-Billing-Export
+        - Key: CustomerReference
+          Value: !Ref CustomerReference
+        - Key: TemplateVersion
+          Value: 1.2.6
+
+  FocusExportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FocusExportBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt FocusExportBucket.Arn
+              - !Sub "${FocusExportBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+          - Sid: EnableAWSDataExportsToWriteToS3
+            Effect: Allow
+            Principal:
+              Service: bcm-data-exports.amazonaws.com
+            Action:
+              - s3:PutObject
+            Resource: !Sub "${FocusExportBucket.Arn}/*"
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:bcm-data-exports:us-east-1:${AWS::AccountId}:export/*"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  LibraFinOpsBillingPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Read-only access to AWS billing and cost management services.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadCostExplorer
+            Effect: Allow
+            Action:
+              - ce:Get*
+              - ce:List*
+              - ce:Describe*
+            Resource: "*"
+
+          - Sid: ReadBilling
+            Effect: Allow
+            Action:
+              - billing:Get*
+              - billing:List*
+              - billing:Describe*
+              - billing:UseSourceView
+              - account:GetAccountInformation
+              - budgets:ViewBudget
+              - budgets:Describe*
+              - budgets:List*
+              - cur:DescribeReportDefinitions
+            Resource: "*"
+
+          - Sid: ReadBillingDataExports
+            Effect: Allow
+            Action:
+              - bcm-data-exports:GetExport
+              - bcm-data-exports:ListExports
+              - bcm-data-exports:ListTables
+              - bcm-data-exports:GetTable
+              - bcm-data-exports:ListExecutions
+              - bcm-data-exports:GetExecution
+              - bcm-data-exports:ListTagsForResource
+            Resource: "*"
+
+          - Sid: ReadFreeTier
+            Effect: Allow
+            Action:
+              - freetier:GetAccountActivity
+              - freetier:GetAccountPlanState
+              - freetier:GetFreeTierAlertPreference
+              - freetier:GetFreeTierUsage
+              - freetier:ListAccountActivities
+            Resource: "*"
+
+          - Sid: ReadSustainability
+            Effect: Allow
+            Action:
+              - sustainability:GetCarbonFootprintSummary
+              - sustainability:GetEstimatedCarbonEmissions
+              - sustainability:GetEstimatedCarbonEmissionsDimensionValues
+            Resource: "*"
+
+          - Sid: ReadPricingCalculator
+            Effect: Allow
+            Action:
+              - bcm-pricing-calculator:GetBillEstimate
+              - bcm-pricing-calculator:GetBillScenario
+              - bcm-pricing-calculator:GetPreferences
+              - bcm-pricing-calculator:GetWorkloadEstimate
+              - bcm-pricing-calculator:ListBillEstimateCommitments
+              - bcm-pricing-calculator:ListBillEstimateInputCommitmentModifications
+              - bcm-pricing-calculator:ListBillEstimateInputUsageModifications
+              - bcm-pricing-calculator:ListBillEstimateLineItems
+              - bcm-pricing-calculator:ListBillEstimates
+              - bcm-pricing-calculator:ListBillScenarioCommitmentModifications
+              - bcm-pricing-calculator:ListBillScenarioUsageModifications
+              - bcm-pricing-calculator:ListBillScenarios
+              - bcm-pricing-calculator:ListTagsForResource
+              - bcm-pricing-calculator:ListWorkloadEstimateUsage
+              - bcm-pricing-calculator:ListWorkloadEstimates
+            Resource: "*"
+
+          - Sid: ReadBillingDashboards
+            Effect: Allow
+            Action:
+              - bcm-dashboards:GetDashboard
+              - bcm-dashboards:GetResourcePolicy
+              - bcm-dashboards:GetScheduledReport
+              - bcm-dashboards:ListDashboards
+              - bcm-dashboards:ListScheduledReports
+              - bcm-dashboards:ListTagsForResource
+            Resource: "*"
+
+          - Sid: ReadBillingRecommendedActions
+            Effect: Allow
+            Action:
+              - bcm-recommended-actions:ListRecommendedActions
+            Resource: "*"
+
+
+  LibraFinOpsAssessmentPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Read-only access required for the Libra FinOps assessment.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadOrganizations
+            Effect: Allow
+            Action:
+              - organizations:DescribeOrganization
+              - organizations:DescribeAccount
+              - organizations:DescribeEffectivePolicy
+              - organizations:DescribePolicy
+              - organizations:ListAccounts
+              - organizations:ListAccountsForParent
+              - organizations:ListChildren
+              - organizations:ListOrganizationalUnitsForParent
+              - organizations:ListParents
+              - organizations:ListPolicies
+              - organizations:ListPoliciesForTarget
+              - organizations:ListRoots
+              - organizations:ListTagsForResource
+            Resource: "*"
+
+          - Sid: ReadResourceTags
+            Effect: Allow
+            Action:
+              - tag:GetResources
+              - tag:GetTagKeys
+              - tag:GetTagValues
+            Resource: "*"
+
+          - Sid: ReadCloudWatchMetrics
+            Effect: Allow
+            Action:
+              - cloudwatch:GetMetricData
+              - cloudwatch:GetMetricStatistics
+              - cloudwatch:ListMetrics
+              - cloudwatch:DescribeAlarms
+            Resource: "*"
+
+          - Sid: ReadSavingsPlans
+            Effect: Allow
+            Action:
+              - savingsplans:DescribeSavingsPlanRates
+              - savingsplans:DescribeSavingsPlans
+              - savingsplans:DescribeSavingsPlansOfferingRates
+              - savingsplans:DescribeSavingsPlansOfferings
+              - savingsplans:ListTagsForResource
+            Resource: "*"
+
+          - Sid: ReadLicenseManager
+            Effect: Allow
+            Action:
+              - license-manager:GetLicenseConfiguration
+              - license-manager:GetLicenseUsage
+              - license-manager:ListLicenseConfigurations
+              - license-manager:ListUsageForLicenseConfiguration
+              - license-manager:ListLicenses
+              - license-manager:ListReceivedLicenses
+              - license-manager:ListDistributedGrants
+              - license-manager:ListTagsForResource
+            Resource: "*"
+
+          - Sid: ReadTrustedAdvisor
+            Effect: Allow
+            Action:
+              - trustedadvisor:GetRecommendation
+              - trustedadvisor:GetOrganizationRecommendation
+              - trustedadvisor:ListChecks
+              - trustedadvisor:ListRecommendations
+              - trustedadvisor:ListRecommendationResources
+              - trustedadvisor:ListOrganizationRecommendations
+              - trustedadvisor:ListOrganizationRecommendationAccounts
+              - trustedadvisor:ListOrganizationRecommendationResources
+            Resource: "*"
+
+          - Sid: ReadFinOpsAgentMetadata
+            Effect: Allow
+            Action:
+              - finops-agent:GetAgentSpace
+              - finops-agent:GetAutomation
+              - finops-agent:GetConnection
+              - finops-agent:GetIntegration
+              - finops-agent:GetTask
+              - finops-agent:ListAgentSpaces
+              - finops-agent:ListAutomations
+              - finops-agent:ListConnections
+              - finops-agent:ListIntegrations
+              - finops-agent:ListTasks
+            Resource: "*"
+
+
+  LibraFocusBucketReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Read-only access to the dedicated FOCUS export bucket.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListFocusExportBucket
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource: !GetAtt FocusExportBucket.Arn
+
+          - Sid: ReadFocusExportBucketObjects
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+            Resource: !Sub "${FocusExportBucket.Arn}/*"
+
+  LibraFinOpsReadOnlyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref CustomerRoleName
+      Description: Read-only cross-account role used by Libra to perform an AWS FinOps assessment
+      MaxSessionDuration: !Ref MaximumSessionDuration
+
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TrustLibraAccount
+            Effect: Allow
+            Principal:
+              AWS: arn:aws:iam::275123487886:root
+            Action:
+              - sts:AssumeRole
+
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/ComputeOptimizerReadOnlyAccess"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/CostOptimizationHubReadOnlyAccess"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/ServiceQuotasReadOnlyAccess"
+        - !Ref LibraFinOpsBillingPolicy
+        - !Ref LibraFinOpsAssessmentPolicy
+        - !Ref LibraFocusBucketReadPolicy
+
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Purpose
+          Value: Libra-FinOps-Assessment
+        - Key: CustomerReference
+          Value: !Ref CustomerReference
+        - Key: TemplateVersion
+          Value: 1.2.6
+
+  Focus12Export:
+    Type: AWS::BCMDataExports::Export
+    DependsOn:
+      - FocusExportBucketPolicy
+    Properties:
+      Export:
+        Name: !Sub "libra-focus-1-2-${CustomerReference}"
+        Description: >
+          FOCUS 1.2 AWS billing and usage export created for Libra's read-only
+          FinOps assessment.
+        DataQuery:
+          QueryStatement: >-
+            SELECT AvailabilityZone, BilledCost, BillingAccountId,
+            BillingAccountName, BillingAccountType, BillingCurrency,
+            BillingPeriodEnd, BillingPeriodStart, CapacityReservationId,
+            CapacityReservationStatus, ChargeCategory, ChargeClass,
+            ChargeDescription, ChargeFrequency, ChargePeriodEnd,
+            ChargePeriodStart, CommitmentDiscountCategory,
+            CommitmentDiscountId, CommitmentDiscountName,
+            CommitmentDiscountQuantity, CommitmentDiscountType,
+            CommitmentDiscountStatus, CommitmentDiscountUnit,
+            ConsumedQuantity, ConsumedUnit, ContractedCost,
+            ContractedUnitPrice, EffectiveCost, InvoiceId,
+            InvoiceIssuerName, ListCost, ListUnitPrice, PricingCategory,
+            PricingCurrency, PricingCurrencyContractedUnitPrice,
+            PricingCurrencyEffectiveCost, PricingCurrencyListUnitPrice,
+            PricingQuantity, PricingUnit, ProviderName, PublisherName,
+            RegionId, RegionName, ResourceId, ResourceName, ResourceType,
+            ServiceCategory, ServiceName, ServiceSubcategory, SkuId,
+            SkuPriceDetails, SkuPriceId, SkuMeter, SubAccountId,
+            SubAccountName, SubAccountType, Tags, x_Discounts,
+            x_Operation, x_ServiceCode FROM FOCUS_1_2_AWS
+        DestinationConfigurations:
+          S3Destination:
+            S3Bucket: !Ref FocusExportBucket
+            S3BucketOwner: !Ref AWS::AccountId
+            S3Prefix: focus
+            S3Region: !Ref AWS::Region
+            S3OutputConfigurations:
+              Compression: PARQUET
+              Format: PARQUET
+              OutputType: CUSTOM
+              Overwrite: OVERWRITE_REPORT
+        RefreshCadence:
+          Frequency: SYNCHRONOUS
+      Tags:
+        - Key: ManagedBy
+          Value: CloudFormation
+        - Key: Purpose
+          Value: Libra-FOCUS-Billing-Export
+        - Key: CustomerReference
+          Value: !Ref CustomerReference
+        - Key: TemplateVersion
+          Value: 1.2.6
+
+Outputs:
+  CustomerOnboardingInformation:
+    Description: Copy this information and send it to your Libra consultant.
+    Value: !Sub |
+      ===============================================================================
+                           Libra AWS FinOps Onboarding Complete
+      ===============================================================================
+
+      The Libra AWS FinOps onboarding stack has been successfully deployed.
+
+      To complete your onboarding, please copy the information below and send it to
+      your Libra consultant.
+
+      ===============================================================================
+
+      Customer Reference
+      ------------------
+      ${CustomerReference}
+
+      AWS Account ID
+      --------------
+      ${AWS::AccountId}
+
+      IAM Role ARN
+      ------------
+      ${LibraFinOpsReadOnlyRole.Arn}
+
+      FOCUS Export Bucket
+      -------------------
+      ${FocusExportBucket}
+
+      FOCUS Export ARN
+      ----------------
+      ${Focus12Export.ExportArn}
+
+      ===============================================================================
+
+      No further configuration is required.
+
+      Libra will use the IAM Role ARN above to securely access your AWS environment
+      using read-only permissions.
+
+      Thank you for choosing Libra.
+
+      ===============================================================================
+      
+  LibraCustomerRoleArn:
+    Description: Send this IAM role ARN to Libra after the stack completes.
+    Value: !GetAtt LibraFinOpsReadOnlyRole.Arn
+
+  CustomerAwsAccountId:
+    Description: AWS account in which this stack was deployed.
+    Value: !Ref AWS::AccountId
+
+  FocusExportBucketName:
+    Description: Private S3 bucket containing the FOCUS billing export.
+    Value: !Ref FocusExportBucket
+
+  FocusExportS3Uri:
+    Description: S3 prefix from which Libra can download FOCUS files.
+    Value: !Sub "s3://${FocusExportBucket}/focus/"
+
+  FocusExportArn:
+    Description: ARN of the AWS Billing Data Export.
+    Value: !GetAtt Focus12Export.ExportArn
+
+  TemplateVersion:
+    Description: Libra onboarding template version.
+    Value: 1.2.6
